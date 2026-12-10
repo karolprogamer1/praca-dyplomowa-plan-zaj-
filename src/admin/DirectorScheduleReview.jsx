@@ -1,0 +1,274 @@
+import { useEffect, useMemo, useState } from 'react';
+import PlanViewer from '../planist/PlanViewer.jsx';
+import { apiFetch } from '../api';
+import '../App.css';
+
+const reviewStatusLabels = {
+  approved: 'Zatwierdzony',
+  revision_requested: 'Cofnięty do poprawy',
+};
+
+function DirectorScheduleReview({ onBack }) {
+  const [plans, setPlans] = useState([]);
+  const [selectedPlanValue, setSelectedPlanValue] = useState('');
+  const [planData, setPlanData] = useState(null);
+  const [loadedPlanValue, setLoadedPlanValue] = useState('');
+  const [reviews, setReviews] = useState([]);
+  const [comment, setComment] = useState('');
+  const [isReturningForRevision, setIsReturningForRevision] = useState(false);
+  const [loadingPlans, setLoadingPlans] = useState(true);
+  const [loadingPlan, setLoadingPlan] = useState(false);
+  const [savingReview, setSavingReview] = useState(false);
+  const [error, setError] = useState('');
+  const [message, setMessage] = useState('');
+
+  const [planId, ...planKeyParts] = selectedPlanValue.split('|');
+  const planKey = planKeyParts.join('|');
+  const selectedReview = useMemo(() => reviews.find((review) => (
+    Number(review.planId) === Number(planId) && review.planKey === planKey
+  )), [reviews, planId, planKey]);
+
+  useEffect(() => {
+    let active = true;
+    Promise.all([apiFetch('/plan/list'), apiFetch('/auth/plan-reviews')])
+      .then(([planList, planReviews]) => {
+        if (!active) return;
+        setPlans(planList);
+        setReviews(planReviews);
+      })
+      .catch((loadError) => {
+        if (active) setError(loadError.message || 'Nie udało się pobrać harmonogramów.');
+      })
+      .finally(() => {
+        if (active) setLoadingPlans(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!selectedPlanValue) {
+      setPlanData(null);
+      setLoadedPlanValue('');
+      return undefined;
+    }
+
+    const [selectedId, ...keyParts] = selectedPlanValue.split('|');
+    const selectedKey = keyParts.join('|');
+    let active = true;
+    setLoadingPlan(true);
+    setError('');
+    apiFetch(`/plan/structured/${selectedId}?planKey=${encodeURIComponent(selectedKey)}`)
+      .then(async (data) => {
+        const overrides = await apiFetch(`/plan/${selectedId}/day-overrides`);
+        if (!active) return;
+        setPlanData({
+          results: data,
+          metadata: {
+            id_plan: Number(selectedId),
+            planKey: selectedKey,
+            dayOverrides: overrides.overrides || [],
+          },
+        });
+        setLoadedPlanValue(selectedPlanValue);
+      })
+      .catch((loadError) => {
+        if (active) setError(loadError.message || 'Nie udało się pobrać wybranego harmonogramu.');
+      })
+      .finally(() => {
+        if (active) setLoadingPlan(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [selectedPlanValue]);
+
+  const saveReview = async (status) => {
+    setSavingReview(true);
+    setError('');
+    setMessage('');
+    try {
+      const review = await apiFetch('/auth/plan-reviews', {
+        method: 'POST',
+        body: JSON.stringify({ planId: Number(planId), planKey, status, comment }),
+      });
+      setReviews((current) => [
+        ...current.filter((item) => (
+          Number(item.planId) !== Number(review.planId) || item.planKey !== review.planKey
+        )),
+        review,
+      ]);
+      setMessage(status === 'approved'
+        ? 'Harmonogram został zatwierdzony.'
+        : 'Harmonogram został cofnięty do poprawy.');
+      setComment('');
+      setIsReturningForRevision(false);
+    } catch (saveError) {
+      setError(saveError.message || 'Nie udało się zapisać decyzji.');
+    } finally {
+      setSavingReview(false);
+    }
+  };
+
+  const currentStatus = selectedReview?.status
+    ? reviewStatusLabels[selectedReview.status]
+    : 'Oczekuje na decyzję';
+
+  const formatCreatedDate = (date) => {
+    if (!date) return 'Data niedostępna';
+    const parsedDate = new Date(date);
+    return Number.isNaN(parsedDate.getTime())
+      ? 'Data niedostępna'
+      : parsedDate.toLocaleString('pl-PL');
+  };
+
+  return (
+    <div className="student-menu-page plan-viewer-page">
+      <section className="student-plan-card">
+        <div className="plan-header">
+          <div>
+            <div className="plan-label">Panel dyrektora</div>
+            <h1>Przegląd i zatwierdzanie harmonogramów</h1>
+            <p className="plan-subtitle">Wybierz wariant, aby go podejrzeć, zatwierdzić lub zwrócić do poprawy.</p>
+          </div>
+          <button type="button" className="card-back-button" onClick={onBack}>Powrót do pulpitu</button>
+        </div>
+
+        {error && <p className="form-notice form-error" role="alert">{error}</p>}
+        {message && <p className="admin-publication-status" role="status">{message}</p>}
+
+        {loadingPlans ? (
+          <p role="status">Ładowanie harmonogramów…</p>
+        ) : plans.length === 0 ? (
+          <p>Nie znaleziono zapisanych harmonogramów.</p>
+        ) : (
+          <>
+            <section aria-labelledby="director-schedule-list-title">
+              <h2 id="director-schedule-list-title">Lista harmonogramów</h2>
+              <div className="admin-table-wrapper">
+                <table className="admin-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">Harmonogram</th>
+                      <th scope="col">Data utworzenia</th>
+                      <th scope="col">Status</th>
+                      <th scope="col">Akcja</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {plans.map((plan) => {
+                      const [, ...keyParts] = plan.value.split('|');
+                      const key = keyParts.join('|');
+                      const review = reviews.find((item) => (
+                        Number(item.planId) === Number(plan.planId) && item.planKey === key
+                      ));
+                      return (
+                        <tr key={plan.value}>
+                          <td>{plan.label}</td>
+                          <td>{formatCreatedDate(plan.date)}</td>
+                          <td>{reviewStatusLabels[review?.status] || 'Oczekuje na decyzję'}</td>
+                          <td>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSelectedPlanValue(plan.value);
+                                setComment('');
+                                setIsReturningForRevision(false);
+                                setMessage('');
+                              }}
+                              disabled={savingReview}
+                            >
+                              Podgląd
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+
+            {selectedPlanValue && (
+              <section className="admin-settings-backup" aria-live="polite">
+                <h2>{plans.find((plan) => plan.value === selectedPlanValue)?.label || 'Podgląd harmonogramu'}</h2>
+                <h2>Status: {currentStatus}</h2>
+                {selectedReview?.comment && (
+                  <p><strong>Uwagi:</strong> {selectedReview.comment}</p>
+                )}
+                {selectedReview?.reviewedAt && (
+                  <p className="admin-settings-help">
+                    Decyzja z {new Date(selectedReview.reviewedAt).toLocaleString('pl-PL')}
+                    {selectedReview.reviewedBy ? ` · ${selectedReview.reviewedBy}` : ''}
+                  </p>
+                )}
+                <div className="admin-form-actions">
+                  <button
+                    type="button"
+                    onClick={() => saveReview('approved')}
+                    disabled={savingReview || loadingPlan || !loadedPlanValue || loadedPlanValue !== selectedPlanValue}
+                  >
+                    {savingReview ? 'Zapisywanie…' : 'Zatwierdź harmonogram'}
+                  </button>
+                  {!isReturningForRevision ? (
+                    <button
+                      type="button"
+                      className="admin-secondary-button"
+                      onClick={() => setIsReturningForRevision(true)}
+                      disabled={savingReview || loadingPlan || !loadedPlanValue || loadedPlanValue !== selectedPlanValue}
+                    >
+                      Cofnij do poprawy
+                    </button>
+                  ) : (
+                    <>
+                      <label>
+                        Powód cofnięcia do poprawy
+                        <textarea
+                          value={comment}
+                          onChange={(event) => setComment(event.target.value)}
+                          maxLength={2000}
+                          rows={3}
+                          required
+                          autoFocus
+                          placeholder="Wpisz uwagi, które zobaczy planista"
+                          disabled={savingReview}
+                        />
+                      </label>
+                      <button
+                        type="button"
+                        className="admin-secondary-button"
+                        onClick={() => {
+                          setIsReturningForRevision(false);
+                          setComment('');
+                        }}
+                        disabled={savingReview}
+                      >
+                        Anuluj
+                      </button>
+                      <button
+                        type="button"
+                        className="admin-danger-button"
+                        onClick={() => saveReview('revision_requested')}
+                        disabled={savingReview || !comment.trim()}
+                      >
+                        {savingReview ? 'Wysyłanie…' : 'Wyślij do poprawy'}
+                      </button>
+                    </>
+                  )}
+                </div>
+              </section>
+            )}
+
+            {loadingPlan && <p role="status">Ładowanie harmonogramu…</p>}
+            {!loadingPlan && planData && loadedPlanValue === selectedPlanValue && (
+              <PlanViewer plansData={planData} showVariantSelector={false} />
+            )}
+          </>
+        )}
+      </section>
+    </div>
+  );
+}
+
+export default DirectorScheduleReview;
