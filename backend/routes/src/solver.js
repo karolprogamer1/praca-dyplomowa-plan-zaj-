@@ -229,119 +229,137 @@ export async function buildAndSolve(input) {
     model.addExactlyOne([...varsForLesson, unscheduledVariables[z]]);
   }
 
-  const variablesForLessonAtSlot = (lessonId, occupiedSlot, roomIndex = null) => {
+  const getOccurrenceSignature = (lessonId) => {
+    const lesson = zajecia[zajeciaIdx.get(lessonId)];
+    const weekStart = Number(lesson.tydzien_od);
+    const weekEnd = Number(lesson.tydzien_do);
+    return JSON.stringify([
+      lesson.data_rozpoczecia ?? null,
+      lesson.data_zakonczenia ?? null,
+      Number.isInteger(weekStart) && weekStart > 0 ? weekStart : 1,
+      Number.isInteger(weekEnd) && weekEnd > 0 ? weekEnd : null,
+      lesson.cykl_tygodniowy === 'co_2_tygodnie' ? 2 : 1,
+    ]);
+  };
+
+  const lessonIntervals = new Map();
+  const roomIntervals = new Map();
+  const maxSlotMinute = slotMinutes.reduce((max, value) => Math.max(max, value), 0);
+
+  const createStartVariable = (lesson, variables, coefficients, label) => {
+    const startVariable = model.newIntVar(
+      0,
+      maxSlotMinute,
+      `start_${label}_${lesson.id}`
+    );
+    model.addEquality(startVariable, LinearExpr.weightedSum(variables, coefficients));
+    return startVariable;
+  };
+
+  const buildLessonInterval = (lessonId) => {
+    if (lessonIntervals.has(lessonId)) return lessonIntervals.get(lessonId);
     const lessonIndex = zajeciaIdx.get(lessonId);
+    if (lessonIndex == null) {
+      lessonIntervals.set(lessonId, null);
+      return null;
+    }
+    const lesson = zajecia[lessonIndex];
     const variables = [];
-    for (const startSlot of startSlotsByLessonAndOccupiedSlot.get(lessonId)[occupiedSlot]) {
-      if (roomIndex == null) {
-        for (let room = 0; room < numRooms; room += 1) {
-          if (x[lessonIndex][startSlot][room]) variables.push(x[lessonIndex][startSlot][room]);
-        }
-      } else if (x[lessonIndex][startSlot][roomIndex]) {
-        variables.push(x[lessonIndex][startSlot][roomIndex]);
+    const coefficients = [];
+    for (let startSlot = 0; startSlot < numSlots; startSlot += 1) {
+      for (let room = 0; room < numRooms; room += 1) {
+        const variable = x[lessonIndex][startSlot][room];
+        if (!variable) continue;
+        variables.push(variable);
+        coefficients.push(slotMinutes[startSlot]);
       }
     }
-    return variables;
+    if (variables.length === 0) {
+      lessonIntervals.set(lessonId, null);
+      return null;
+    }
+    const startVariable = createStartVariable(lesson, variables, coefficients, 'lesson');
+    const duration = Number(lesson.durationMinutes) || 15;
+    const interval = model.newOptionalIntervalVar(
+      startVariable,
+      duration,
+      startVariable.plus(duration),
+      unscheduledVariables[lessonIndex].not(),
+      `lesson_${lesson.id}`
+    );
+    lessonIntervals.set(lessonId, interval);
+    return interval;
   };
 
-  const addResourceConflicts = (lessonIds, roomScoped = false) => {
-    const occurrenceSignature = (lessonId) => {
-      const lesson = zajecia[zajeciaIdx.get(lessonId)];
-      const weekStart = Number(lesson.tydzien_od);
-      const weekEnd = Number(lesson.tydzien_do);
-      return JSON.stringify([
-        lesson.data_rozpoczecia ?? null,
-        lesson.data_zakonczenia ?? null,
-        Number.isInteger(weekStart) && weekStart > 0 ? weekStart : 1,
-        Number.isInteger(weekEnd) && weekEnd > 0 ? weekEnd : null,
-        lesson.cykl_tygodniowy === 'co_2_tygodnie' ? 2 : 1,
-      ]);
-    };
-    const lessonsByOccurrence = new Map();
+  const buildRoomInterval = (lessonId, roomIndex) => {
+    const cacheKey = `${lessonId}|${roomIndex}`;
+    if (roomIntervals.has(cacheKey)) return roomIntervals.get(cacheKey);
+    const lessonIndex = zajeciaIdx.get(lessonId);
+    if (lessonIndex == null) {
+      roomIntervals.set(cacheKey, null);
+      return null;
+    }
+    const lesson = zajecia[lessonIndex];
+    const variables = [];
+    const coefficients = [];
+    for (let startSlot = 0; startSlot < numSlots; startSlot += 1) {
+      const variable = x[lessonIndex][startSlot][roomIndex];
+      if (!variable) continue;
+      variables.push(variable);
+      coefficients.push(slotMinutes[startSlot]);
+    }
+    if (variables.length === 0) {
+      roomIntervals.set(cacheKey, null);
+      return null;
+    }
+    const presence = model.newBoolVar(`room_present_${lesson.id}_${rooms[roomIndex].id}`);
+    model.addEquality(presence, LinearExpr.sum(variables));
+    const startVariable = createStartVariable(
+      lesson, variables, coefficients, `room_${rooms[roomIndex].id}`
+    );
+    const duration = Number(lesson.durationMinutes) || 15;
+    const interval = model.newOptionalIntervalVar(
+      startVariable,
+      duration,
+      startVariable.plus(duration),
+      presence,
+      `room_${lesson.id}_${rooms[roomIndex].id}`
+    );
+    roomIntervals.set(cacheKey, interval);
+    return interval;
+  };
+
+  const addNoOverlapForOccurrences = (lessonIds, intervalFactory) => {
+    const groups = new Map();
     for (const lessonId of lessonIds) {
-      const signature = occurrenceSignature(lessonId);
-      if (!lessonsByOccurrence.has(signature)) lessonsByOccurrence.set(signature, []);
-      lessonsByOccurrence.get(signature).push(lessonId);
+      const signature = getOccurrenceSignature(lessonId);
+      if (!groups.has(signature)) groups.set(signature, []);
+      groups.get(signature).push(lessonId);
     }
+    const groupEntries = [...groups.values()]
+      .map((ids) => ({
+        ids,
+        intervals: ids.map(intervalFactory).filter(Boolean),
+      }))
+      .filter((entry) => entry.intervals.length > 0);
 
-    const addSameOccurrenceConflicts = (sameOccurrenceIds) => {
-      const variablesBySlot = Array.from({ length: numSlots }, () => (
-        roomScoped ? Array.from({ length: numRooms }, () => []) : []
-      ));
-      for (const lessonId of sameOccurrenceIds) {
-        const lessonIndex = zajeciaIdx.get(lessonId);
-        for (let occupiedSlot = 0; occupiedSlot < numSlots; occupiedSlot += 1) {
-          const starts = startSlotsByLessonAndOccupiedSlot.get(lessonId)[occupiedSlot];
-          if (roomScoped) {
-            for (let room = 0; room < numRooms; room += 1) {
-              for (const startSlot of starts) {
-                if (x[lessonIndex][startSlot][room]) {
-                  variablesBySlot[occupiedSlot][room].push(x[lessonIndex][startSlot][room]);
-                }
-              }
-            }
-          } else {
-            for (const startSlot of starts) {
-              for (let room = 0; room < numRooms; room += 1) {
-                if (x[lessonIndex][startSlot][room]) {
-                  variablesBySlot[occupiedSlot].push(x[lessonIndex][startSlot][room]);
-                }
-              }
-            }
-          }
-        }
-      }
-
-      for (const slotVariables of variablesBySlot) {
-        const resourceGroups = roomScoped ? slotVariables : [slotVariables];
-        for (const variables of resourceGroups) {
-          if (variables.length > 1) model.addAtMostOne(variables);
-        }
-      }
-    };
-    const addPairConflict = (firstId, secondId) => {
-      if (!occurrencesOverlap(firstId, secondId)) return;
-      for (let occupiedSlot = 0; occupiedSlot < numSlots; occupiedSlot += 1) {
-        if (roomScoped) {
-          for (let room = 0; room < numRooms; room += 1) {
-            const firstVariables = variablesForLessonAtSlot(firstId, occupiedSlot, room);
-            const secondVariables = variablesForLessonAtSlot(secondId, occupiedSlot, room);
-            if (firstVariables.length > 0 && secondVariables.length > 0) {
-              model.addAtMostOne([...firstVariables, ...secondVariables]);
-            }
-          }
-        } else {
-          const firstVariables = variablesForLessonAtSlot(firstId, occupiedSlot);
-          const secondVariables = variablesForLessonAtSlot(secondId, occupiedSlot);
-          if (firstVariables.length > 0 && secondVariables.length > 0) {
-            model.addAtMostOne([...firstVariables, ...secondVariables]);
-          }
-        }
-      }
-    };
-
-    const occurrenceGroups = [...lessonsByOccurrence.values()];
-    occurrenceGroups
-      .filter((group) => group.length > 1 && occurrencesOverlap(group[0], group[1]))
-      .forEach(addSameOccurrenceConflicts);
-    for (let firstGroup = 0; firstGroup < occurrenceGroups.length; firstGroup += 1) {
-      for (let secondGroup = firstGroup + 1; secondGroup < occurrenceGroups.length; secondGroup += 1) {
-        for (const firstId of occurrenceGroups[firstGroup]) {
-          for (const secondId of occurrenceGroups[secondGroup]) {
-            addPairConflict(firstId, secondId);
-          }
-        }
+    for (const entry of groupEntries) {
+      if (entry.intervals.length > 1) model.addNoOverlap(entry.intervals);
+    }
+    for (let firstGroup = 0; firstGroup < groupEntries.length; firstGroup += 1) {
+      for (let secondGroup = firstGroup + 1; secondGroup < groupEntries.length; secondGroup += 1) {
+        if (!occurrencesOverlap(groupEntries[firstGroup].ids[0], groupEntries[secondGroup].ids[0])) continue;
+        const intervals = [...groupEntries[firstGroup].intervals, ...groupEntries[secondGroup].intervals];
+        if (intervals.length > 1) model.addNoOverlap(intervals);
       }
     }
   };
-  const addSameStartConflicts = (firstId, secondId) => {
+
+  const addPairNoOverlap = (firstId, secondId) => {
     if (!occurrencesOverlap(firstId, secondId)) return;
-    const firstIndex = zajeciaIdx.get(firstId);
-    const secondIndex = zajeciaIdx.get(secondId);
-    for (let slot = 0; slot < numSlots; slot += 1) {
-      const variables = [...x[firstIndex][slot], ...x[secondIndex][slot]].filter(Boolean);
-      if (variables.length > 1) model.addAtMostOne(variables);
-    }
+    const firstInterval = buildLessonInterval(firstId);
+    const secondInterval = buildLessonInterval(secondId);
+    if (firstInterval && secondInterval) model.addNoOverlap([firstInterval, secondInterval]);
   };
 
   // 4. Konflikty grup są sprawdzane tylko dla wspólnych tygodni wystąpień.
@@ -351,8 +369,9 @@ export async function buildAndSolve(input) {
     if (!groupLessons.has(z.grupa_id)) groupLessons.set(z.grupa_id, []);
     groupLessons.get(z.grupa_id).push(z.id);
   }
-
-  for (const lessonIds of groupLessons.values()) addResourceConflicts(lessonIds);
+  for (const lessonIds of groupLessons.values()) {
+    addNoOverlapForOccurrences(lessonIds, buildLessonInterval);
+  }
 
   const isLecture = (lesson) => /wyklad/i.test(
     String(lesson.typ || '').replace(/[łŁ]/g, 'l').normalize('NFD').replace(/\p{Diacritic}/gu, '')
@@ -366,8 +385,7 @@ export async function buildAndSolve(input) {
       const second = zajecia[secondIndex];
       if ((isLecture(first) && isPractical(second))
         || (isPractical(first) && isLecture(second))) {
-        addResourceConflicts([first.id, second.id]);
-        addSameStartConflicts(first.id, second.id);
+        addPairNoOverlap(first.id, second.id);
       }
     }
   }
@@ -381,7 +399,7 @@ export async function buildAndSolve(input) {
       const pairKey = [ungroupedId, other.id].sort((a, b) => a - b).join('|');
       if (addedUngroupedPairs.has(pairKey)) continue;
       addedUngroupedPairs.add(pairKey);
-      addResourceConflicts([ungroupedId, other.id]);
+      addPairNoOverlap(ungroupedId, other.id);
     }
   }
 
@@ -409,7 +427,7 @@ export async function buildAndSolve(input) {
         const pairKey = [String(firstId), String(secondId)].sort().join('|');
         if (studentConflictPairs.has(pairKey)) continue;
         studentConflictPairs.add(pairKey);
-        addResourceConflicts([firstId, secondId]);
+        addPairNoOverlap(firstId, secondId);
       }
     }
   }
@@ -420,8 +438,9 @@ export async function buildAndSolve(input) {
     if (!lecturerLessons.has(z.wykladowca_id)) lecturerLessons.set(z.wykladowca_id, []);
     lecturerLessons.get(z.wykladowca_id).push(z.id);
   }
-
-  for (const lessonIds of lecturerLessons.values()) addResourceConflicts(lessonIds);
+  for (const lessonIds of lecturerLessons.values()) {
+    addNoOverlapForOccurrences(lessonIds, buildLessonInterval);
+  }
 
   const adjacencyPairKeys = new Set((adjacencyPairs || []).map((pair) => (
     [pair.firstId, pair.secondId].sort().join('|')
@@ -493,7 +512,12 @@ export async function buildAndSolve(input) {
   }
 
   // 6. Ta sama sala może być użyta ponownie w innym tygodniu.
-  addResourceConflicts(zajecia.map((item) => item.id), true);
+  for (let roomIndex = 0; roomIndex < numRooms; roomIndex += 1) {
+    addNoOverlapForOccurrences(
+      zajecia.map((item) => item.id),
+      (lessonId) => buildRoomInterval(lessonId, roomIndex)
+    );
+  }
 
   // 8. Funkcja celu: minimalizacja kar i maksymalizacja spełnionych preferencji miękkich.
   const objectiveVariables = [];
@@ -667,6 +691,7 @@ export async function buildAndSolve(input) {
   }
 
   if (windowPreference > 0) {
+    const windowGapCapMinutes = Number(process.env.SOLVER_WINDOW_CAP) || Infinity;
     const lessonsByLecturer = new Map();
     zajecia.forEach((lesson) => {
       if (lesson.wykladowca_id == null) return;
@@ -706,6 +731,7 @@ export async function buildAndSolve(input) {
                   const laterStart = slotMinutes[laterSlot];
                   const gapMinutes = laterStart - earlierEnd;
                   if (gapMinutes <= 15) continue;
+                  if (gapMinutes > windowGapCapMinutes) continue;
 
                   const laterPlacement = placementVariables.get(`${laterLesson.id}|${laterSlot}`);
                   if (!laterPlacement) continue;
@@ -885,15 +911,38 @@ export async function buildAndSolve(input) {
   const objectiveExpr = LinearExpr.weightedSum(objectiveVariables, objectiveCoefficients);
   model.minimize(objectiveExpr);
 
+  if (process.env.SOLVER_DEBUG) {
+    const proto = model.proto();
+    console.error('[solver-debug]', JSON.stringify({
+      lessons: numZajecia,
+      slots: numSlots,
+      rooms: numRooms,
+      variables: proto.variables?.length ?? null,
+      constraints: proto.constraints?.length ?? null,
+      objectiveTerms: objectiveVariables.length,
+      maxTimeSeconds: timeLimitSeconds,
+    }));
+  }
+
   // 9. Rozwiązywanie
   const solver = new CpSolver();
   solver.parameters.maxTimeInSeconds = timeLimitSeconds;
-  solver.parameters.numSearchWorkers = 1;
+  solver.parameters.numWorkers = 1;
+  //solver.parameters.maxMemoryInMb = 4000;
   const startTime = Date.now();
   const response = await solver.solve(model);
   const solveTime = (Date.now() - startTime) / 1000;
 
   const status = solver.statusName(response.status);
+  if (process.env.SOLVER_DEBUG) {
+    console.error('[solver-result]', JSON.stringify({
+      status,
+      solveTimeSeconds: solveTime,
+      objectiveValue: ['OPTIMAL', 'FEASIBLE'].includes(String(status).toUpperCase())
+        ? solver.objectiveValue()
+        : null,
+    }));
+  }
   const hasSolution = ['OPTIMAL', 'FEASIBLE'].includes(String(status).toUpperCase());
 
   // 10. Ekstrakcja wyników

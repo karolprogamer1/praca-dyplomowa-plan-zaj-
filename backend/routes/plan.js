@@ -3152,6 +3152,22 @@ router.put('/:id/details', async (req, res) => {
            WHERE plan_id = $1 AND id_plan_zajec = ANY($3::int[])`,
           [planId, roomId, matchedPlanEntryIds]
         );
+      } else {
+        // Raporty wygenerowane przez solver nie zawierają id_plan_zajec,
+        // dlatego dopasowuję wpisy po przedmiocie, dniu i godzinie rozpoczęcia.
+        for (const entry of matchingEntries) {
+          const entryCourseId = getPlanEntryZajeciaId(entry);
+          const entryDay = normalizePlanDay(entry.day);
+          const entryStartTime = String(entry.time || '').split('-')[0].trim();
+          if (entryCourseId == null || !entryDay || !entryStartTime) continue;
+          await client.query(
+            `UPDATE plan_zajec
+             SET sala_id = $3
+             WHERE plan_id = $1 AND zajecia_id = $2
+               AND LOWER(day_of_week) = $4 AND start_time = $5::time`,
+            [planId, entryCourseId, roomId, entryDay, entryStartTime]
+          );
+        }
       }
     }
     await client.query('COMMIT');
