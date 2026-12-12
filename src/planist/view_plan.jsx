@@ -1854,7 +1854,7 @@ function ViewPlan({ user, plan = {}, stats, onClear, studyMode = 'STAC', initial
   }, [showObjectiveBreakdown]);
 
   useEffect(() => {
-    if (!activeConflictResolution) return undefined;
+    if (!activeConflictResolutionState) return undefined;
     const handleKeyDown = (event) => {
       if (event.key === 'Escape' && !crossPlanSaving) {
         setActiveConflictResolution(null);
@@ -1863,7 +1863,7 @@ function ViewPlan({ user, plan = {}, stats, onClear, studyMode = 'STAC', initial
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [activeConflictResolution, crossPlanSaving]);
+  }, [activeConflictResolutionState, crossPlanSaving]);
 
   const showPlanEditError = useCallback((message) => {
     if (manualPlanId || (isEditing && editingPlanId)) setManualErrorDialog(message);
@@ -3724,8 +3724,13 @@ function ViewPlan({ user, plan = {}, stats, onClear, studyMode = 'STAC', initial
   const totalCourseCount = derivedCourseCount;
   const scheduledCourseCount = scheduledCourseIds.size;
   const unscheduledCourseCount = Math.max(0, totalCourseCount - scheduledCourseCount);
-  const baseEffectiveStats = selectedPlanData.stats || stats
+  // Statystyki pokazujemy tylko wtedy, gdy dla bieżącego filtra semestru
+  // istnieje wariant planu. Inaczej po przełączeniu na semestr bez planu
+  // wyświetlały się dane starego planu (i brakowało w nich np. pola `hard`).
+  const hasPlanForCurrentSelection = planKeys.length > 0;
+  const baseEffectiveStats = hasPlanForCurrentSelection && (selectedPlanData.stats || stats)
     ? {
+      ...(stats || {}),
       ...(selectedPlanData.stats || {}),
       optimization: [
         'joint-selection-plan-evaluation-including-unscheduled-penalty',
@@ -3737,9 +3742,42 @@ function ViewPlan({ user, plan = {}, stats, onClear, studyMode = 'STAC', initial
         ?? stats?.optimization,
     }
     : null;
+  const normalizedHardStats = {
+    ok: 0,
+    total: 0,
+    ...(baseEffectiveStats?.hard || {}),
+  };
+  const normalizedSoftStats = {
+    ok: 0,
+    total: 0,
+    ...(baseEffectiveStats?.soft || {}),
+  };
+  const normalizedPrefStats = {
+    ok: 0,
+    total: 0,
+    ...(baseEffectiveStats?.prefs || {}),
+  };
   const effectiveStats = baseEffectiveStats
     ? {
       ...baseEffectiveStats,
+      hard: normalizedHardStats,
+      soft: normalizedSoftStats,
+      prefs: normalizedPrefStats,
+      hardOkPct: Number.isFinite(baseEffectiveStats.hardOkPct)
+        ? baseEffectiveStats.hardOkPct
+        : (normalizedHardStats.total > 0
+          ? Math.round((normalizedHardStats.ok / normalizedHardStats.total) * 100)
+          : 100),
+      softOkPct: Number.isFinite(baseEffectiveStats.softOkPct)
+        ? baseEffectiveStats.softOkPct
+        : (normalizedSoftStats.total > 0
+          ? Math.round((normalizedSoftStats.ok / normalizedSoftStats.total) * 100)
+          : 100),
+      preferredOkPct: Number.isFinite(baseEffectiveStats.preferredOkPct)
+        ? baseEffectiveStats.preferredOkPct
+        : (normalizedPrefStats.total > 0
+          ? Math.round((normalizedPrefStats.ok / normalizedPrefStats.total) * 100)
+          : 100),
       optimization: [
         'joint-selection-plan-evaluation-including-unscheduled-penalty',
         'selected-variant-objective-aggregation-including-unscheduled-penalty',
@@ -5093,7 +5131,7 @@ function ViewPlan({ user, plan = {}, stats, onClear, studyMode = 'STAC', initial
           </div>
           {/* Removed the tabs container as the filtering is now done via selects */}
         </div>
-        {isAnyPlanLoaded && hasPlanLoaded && stats && effectiveStats && (
+        {isAnyPlanLoaded && hasPlanLoaded && effectiveStats && (
           <div className="stats-container" style={{ marginTop: '1rem' }}>
             <h4>Wyniki optymalizacji:</h4>
             {getOptimizationStatusLabel(effectiveStats.optimization?.status) && (
@@ -5105,9 +5143,9 @@ function ViewPlan({ user, plan = {}, stats, onClear, studyMode = 'STAC', initial
               <p>Zajęcia zaplanowane: {scheduledCourseCount}/{totalCourseCount}
                 {' '}({unscheduledCourseCount} niezaplanowane)</p>
             )}
-            {effectiveStats.hard.total > 0 && (
-              <p>Spełnione ograniczenia twarde: {effectiveStats.hardOkPct}%
-                {' '}({effectiveStats.hard.ok}/{effectiveStats.hard.total})</p>
+            {(effectiveStats.hard?.total || 0) > 0 && (
+              <p>Spełnione ograniczenia twarde: {effectiveStats.hardOkPct ?? 100}%
+                {' '}({effectiveStats.hard?.ok || 0}/{effectiveStats.hard?.total || 0})</p>
             )}
             <p>Spełnione ograniczenia miękkie: {effectiveStats.softOkPct}% ({effectiveStats.soft?.ok || 0}/{effectiveStats.soft?.total || 0})</p>
             <p>Spełnione preferencje: {effectiveStats.preferredOkPct}% ({effectiveStats.prefs?.ok || 0}/{effectiveStats.prefs?.total || 0})</p>
@@ -5138,7 +5176,7 @@ function ViewPlan({ user, plan = {}, stats, onClear, studyMode = 'STAC', initial
             )}
           </div>
         )}
-        {stats && showObjectiveBreakdown && effectiveStats?.optimization?.objectiveValue != null && (
+        {showObjectiveBreakdown && effectiveStats?.optimization?.objectiveValue != null && (
           <div
             className="objective-breakdown-backdrop"
             onMouseDown={(event) => {
